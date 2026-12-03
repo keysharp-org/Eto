@@ -13,6 +13,9 @@ namespace Eto.GtkSharp
 	{
 		public static bool UseHeaderBar;
 
+		/// <summary>The LinuxAppId the app was built with, which names its .desktop file and installed icon.</summary>
+		public static string AppId;
+
 		// Whether GTK is running on its Wayland GDK backend (vs X11/XWayland). Honors GDK_BACKEND (a
 		// comma-separated priority list) which can force X11 under a Wayland session; otherwise a set
 		// WAYLAND_DISPLAY indicates Wayland. Fixed for the process. NOTE: this is deliberately distinct from
@@ -36,7 +39,7 @@ namespace Eto.GtkSharp
 
 			// Wayland and X11 match windows to the installed .desktop file by these.
 			// Set after init, which replaces the program name with the process name.
-			var appId = Assembly.GetEntryAssembly()?.GetCustomAttributes<AssemblyMetadataAttribute>().FirstOrDefault(r => r.Key == "Eto.LinuxAppId")?.Value;
+			var appId = AppId = Assembly.GetEntryAssembly()?.GetCustomAttributes<AssemblyMetadataAttribute>().FirstOrDefault(r => r.Key == "Eto.LinuxAppId")?.Value;
 			if (!string.IsNullOrEmpty(appId))
 			{
 				GLib.Global.ProgramName = appId;
@@ -242,6 +245,11 @@ namespace Eto.GtkSharp
 			p.Add<OpenFileDialog.IHandler>(() => new OpenFileDialogHandler());
 			p.Add<ColorDialog.IHandler>(() => new ColorDialogHandler());
 			p.Add<PixelLayout.IHandler>(() => new PixelLayoutHandler());
+#if GTK3
+			p.Add<Popover.IHandler>(() => new PopoverHandler());
+#else
+			p.Add<Popover.IHandler>(() => new ThemedPopoverHandler());
+#endif
 			p.Add<SaveFileDialog.IHandler>(() => new SaveFileDialogHandler());
 			p.Add<SelectFolderDialog.IHandler>(() => new SelectFolderDialogHandler());
 			p.Add<FontDialog.IHandler>(() => new FontDialogHandler());

@@ -71,6 +71,7 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 	DateTimePatternInfo patternInfo;
 	char promptChar = '_';
 	CultureInfo culture;
+	CultureInfo maskCulture;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="DateTimeMaskedTextProvider"/> class.
@@ -81,13 +82,94 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 	{
 		this.mode = mode;
 		this.culture = culture ?? CultureInfo.CurrentCulture;
-		patternInfo = CreatePatternInfo(mode, this.culture);
+		maskCulture = CreateMaskCulture(this.culture);
+		patternInfo = CreatePatternInfo(mode, maskCulture);
 		inner = CreateInner();
 	}
 
+	// A mask can't contain invisible formatting characters or whitespace other than a regular space, nor can they be
+	// typed or set as its text, so clean them out of everything the text is built from, e.g. the right-to-left marks
+	// ICU's Arabic cultures put around the date separator.
+	static CultureInfo CreateMaskCulture(CultureInfo culture)
+	{
+		var format = culture.DateTimeFormat;
+		var dateSeparator = CleanForMask(format.DateSeparator);
+		var timeSeparator = CleanForMask(format.TimeSeparator);
+		var shortDatePattern = CleanForMask(format.ShortDatePattern);
+		var shortTimePattern = CleanForMask(format.ShortTimePattern);
+		var amDesignator = CleanForMask(format.AMDesignator);
+		var pmDesignator = CleanForMask(format.PMDesignator);
+
+		// Some scripts' combining marks (e.g. Devanagari vowel signs) can't be held by a mask at all, so when the
+		// time's words or AM/PM designators use them, fall back to a 24-hour time.
+		var hasDesignator = HasToken(shortTimePattern, 't');
+		var unmaskable = !IsMaskable(shortTimePattern) || (hasDesignator && !(IsMaskable(amDesignator) && IsMaskable(pmDesignator)));
+
+		// A 12-hour time can't tell AM from PM without designators that differ, which some ICU versions give
+		// (e.g. mi with empty designators), so it falls back too.
+		var ambiguous = HasToken(shortTimePattern, 'h')
+			&& (!hasDesignator
+				|| string.IsNullOrWhiteSpace(amDesignator)
+				|| string.IsNullOrWhiteSpace(pmDesignator)
+				|| string.Equals(amDesignator.Trim(), pmDesignator.Trim(), StringComparison.OrdinalIgnoreCase));
+
+		if (unmaskable || ambiguous)
+			shortTimePattern = "HH:mm";
+
+		if (dateSeparator == format.DateSeparator
+			&& timeSeparator == format.TimeSeparator
+			&& shortDatePattern == format.ShortDatePattern
+			&& shortTimePattern == format.ShortTimePattern
+			&& amDesignator == format.AMDesignator
+			&& pmDesignator == format.PMDesignator)
+			return culture;
+
+		var maskCulture = (CultureInfo)culture.Clone();
+		maskCulture.DateTimeFormat.DateSeparator = dateSeparator;
+		maskCulture.DateTimeFormat.TimeSeparator = timeSeparator;
+		maskCulture.DateTimeFormat.ShortDatePattern = shortDatePattern;
+		maskCulture.DateTimeFormat.ShortTimePattern = shortTimePattern;
+		maskCulture.DateTimeFormat.AMDesignator = amDesignator;
+		maskCulture.DateTimeFormat.PMDesignator = pmDesignator;
+		return maskCulture;
+	}
+
+	static string CleanForMask(string text) => FixedMaskedTextProvider.NormalizeWhitespace(RemoveFormatCharacters(text));
+
+	// whether the pattern uses the format character, ignoring quoted or escaped literals (e.g. fr-CA's "HH 'h' mm")
+	static bool HasToken(string pattern, char token)
+	{
+		for (var i = 0; i < pattern.Length; i++)
+		{
+			var ch = pattern[i];
+			if (ch == '\'' || ch == '"')
+			{
+				var end = pattern.IndexOf(ch, i + 1);
+				i = end < 0 ? pattern.Length : end;
+			}
+			else if (ch == '\\')
+				i++;
+			else if (ch == token)
+				return true;
+		}
+		return false;
+	}
+
+	// matches the characters a mask accepts as literals or input
+	static bool IsMaskable(string text) => text == null || text.All(ch => char.IsLetterOrDigit(ch) || char.IsPunctuation(ch) || char.IsSymbol(ch) || ch == ' ');
+
+	static string RemoveFormatCharacters(string text)
+	{
+		if (string.IsNullOrEmpty(text) || !text.Any(IsFormatCharacter))
+			return text;
+		return new string(text.Where(ch => !IsFormatCharacter(ch)).ToArray());
+	}
+
+	static bool IsFormatCharacter(char ch) => char.GetUnicodeCategory(ch) == UnicodeCategory.Format;
+
 	FixedMaskedTextProvider CreateInner()
 	{
-		return new FixedMaskedTextProvider(patternInfo.Mask, culture)
+		return new FixedMaskedTextProvider(patternInfo.Mask, maskCulture)
 		{
 			PromptChar = promptChar
 		};
@@ -109,7 +191,8 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 		set
 		{
 			culture = value ?? CultureInfo.CurrentCulture;
-			patternInfo = CreatePatternInfo(mode, culture);
+			maskCulture = CreateMaskCulture(culture);
+			patternInfo = CreatePatternInfo(mode, maskCulture);
 			RecreateProvider();
 		}
 	}
@@ -125,7 +208,7 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 			if (mode == value)
 				return;
 			mode = value;
-			patternInfo = CreatePatternInfo(mode, culture);
+			patternInfo = CreatePatternInfo(mode, maskCulture);
 			RecreateProvider();
 		}
 	}
@@ -203,39 +286,78 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 	{
 		if (value == null)
 			return string.Empty;
-		return value.Value.ToString(patternInfo.Format, culture);
+		var text = value.Value.ToString(patternInfo.Format, maskCulture);
+
+		// pad a designator shorter than its slots so the parts after it stay where the mask expects them
+		foreach (var segment in patternInfo.Segments)
+		{
+			if (segment.Part != DateTimeSegmentPart.Designator)
+				continue;
+			var designator = value.Value.Hour < 12 ? maskCulture.DateTimeFormat.AMDesignator : maskCulture.DateTimeFormat.PMDesignator;
+			var length = Math.Min(designator?.Length ?? 0, segment.Length);
+			if (length < segment.Length && segment.Start + length <= text.Length)
+				text = text.Insert(segment.Start + length, new string(' ', segment.Length - length));
+		}
+		return text;
 	}
 
 	bool TryParse(string text, out DateTime result)
 	{
-		DateTime parsed = this.value ?? DateTime.Now;
+		// The text is formatted with the culture's calendar (e.g. Thai Buddhist or Persian), so read it back in that calendar too.
+		var calendar = maskCulture.DateTimeFormat.Calendar;
+		var current = this.value ?? DateTime.Now;
+		if (current < calendar.MinSupportedDateTime)
+			current = calendar.MinSupportedDateTime;
+		if (current > calendar.MaxSupportedDateTime)
+			current = calendar.MaxSupportedDateTime;
+
+		var year = calendar.GetYear(current);
+		var month = calendar.GetMonth(current);
+		var day = calendar.GetDayOfMonth(current);
+		var hour = current.Hour;
+		var minute = current.Minute;
+		var second = current.Second;
+		var isShortYear = false;
 		var didParse = false;
 		var hasDesignator = patternInfo.Segments.Any(r => r.Part == DateTimeSegmentPart.Designator);
 		int? hour12 = null;
 		bool? isPm = null;
 		foreach (var segment in patternInfo.Segments)
 		{
-			if (segment.Start + segment.Length > text.Length)
+			// a designator at the end can be cut short when its last slots are empty
+			if (segment.Start + segment.Length > text.Length && (segment.Part != DateTimeSegmentPart.Designator || segment.Start >= text.Length))
 				break;
-			var str = text.Substring(segment.Start, segment.Length);
-			if (int.TryParse(str, NumberStyles.Integer, culture, out var intValue))
+			var str = text.Substring(segment.Start, Math.Min(segment.Length, text.Length - segment.Start));
+			if (int.TryParse(str, NumberStyles.Integer, maskCulture, out var intValue))
 			{
-				parsed = segment.Part switch
+				switch (segment.Part)
 				{
-					DateTimeSegmentPart.Year => new DateTime(intValue, parsed.Month, parsed.Day, parsed.Hour, parsed.Minute, parsed.Second),
-					DateTimeSegmentPart.Month => new DateTime(parsed.Year, Math.Min(12, Math.Max(1, intValue)), parsed.Day, parsed.Hour, parsed.Minute, parsed.Second),
-					DateTimeSegmentPart.Day => new DateTime(parsed.Year, parsed.Month, Math.Min(DateTime.DaysInMonth(parsed.Year, parsed.Month), Math.Max(1, intValue)), parsed.Hour, parsed.Minute, parsed.Second),
-					DateTimeSegmentPart.Hour when hasDesignator => parsed,
-					DateTimeSegmentPart.Hour => new DateTime(parsed.Year, parsed.Month, parsed.Day, Math.Min(23, Math.Max(0, intValue)), parsed.Minute, parsed.Second),
-					DateTimeSegmentPart.Minute => new DateTime(parsed.Year, parsed.Month, parsed.Day, parsed.Hour, Math.Min(59, Math.Max(0, intValue)), parsed.Second),
-					DateTimeSegmentPart.Second => new DateTime(parsed.Year, parsed.Month, parsed.Day, parsed.Hour, parsed.Minute, Math.Min(59, Math.Max(0, intValue))),
-					_ => parsed
-				};
-				if (segment.Part == DateTimeSegmentPart.Hour && hasDesignator)
-					hour12 = Math.Min(12, Math.Max(1, intValue));
+					case DateTimeSegmentPart.Year:
+						year = intValue;
+						isShortYear = segment.Length <= 2;
+						break;
+					case DateTimeSegmentPart.Month:
+						month = intValue;
+						break;
+					case DateTimeSegmentPart.Day:
+						day = intValue;
+						break;
+					case DateTimeSegmentPart.Hour when hasDesignator:
+						hour12 = Clamp(intValue, 1, 12);
+						break;
+					case DateTimeSegmentPart.Hour:
+						hour = Clamp(intValue, 0, 23);
+						break;
+					case DateTimeSegmentPart.Minute:
+						minute = Clamp(intValue, 0, 59);
+						break;
+					case DateTimeSegmentPart.Second:
+						second = Clamp(intValue, 0, 59);
+						break;
+				}
 				didParse = true;
 			}
-			else if (segment.Part == DateTimeSegmentPart.Designator && TryParseDesignator(str, culture, out var parsedIsPm))
+			else if (segment.Part == DateTimeSegmentPart.Designator && TryParseDesignator(str, maskCulture, out var parsedIsPm))
 			{
 				isPm = parsedIsPm;
 				didParse = true;
@@ -250,10 +372,27 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 
 		if (hour12 != null)
 		{
-			var hour = hour12.Value % 12;
-			if (isPm ?? parsed.Hour >= 12)
-				hour += 12;
-			parsed = new DateTime(parsed.Year, parsed.Month, parsed.Day, hour, parsed.Minute, parsed.Second);
+			var pm = isPm ?? hour >= 12;
+			hour = hour12.Value % 12 + (pm ? 12 : 0);
+		}
+
+		DateTime parsed;
+		try
+		{
+			if (isShortYear)
+				year = calendar.ToFourDigitYear(year);
+
+			// Each part is edited on its own, so the combination may not exist (e.g. April 31, or February 29 in a non-leap year).
+			year = Clamp(year, calendar.GetYear(calendar.MinSupportedDateTime), calendar.GetYear(calendar.MaxSupportedDateTime));
+			month = Clamp(month, 1, calendar.GetMonthsInYear(year));
+			day = Clamp(day, 1, calendar.GetDaysInMonth(year, month));
+			parsed = calendar.ToDateTime(year, month, day, hour, minute, second, 0);
+		}
+		catch (ArgumentOutOfRangeException)
+		{
+			// partially supported years at the edges of the calendar's range
+			result = default;
+			return false;
 		}
 
 		switch (mode)
@@ -278,37 +417,45 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 		return true;
 	}
 
+	static int Clamp(int value, int min, int max) => Math.Min(max, Math.Max(min, value));
+
 	static bool TryParseDesignator(string text, CultureInfo culture, out bool isPm)
 	{
 		var designator = text.Trim();
 		if (designator.Length > 0)
 		{
-			if (IsDesignatorMatch(designator, culture.DateTimeFormat.AMDesignator))
+			// one designator can start with the other (e.g. ak's "AN" and "ANW"), so an exact match wins
+			foreach (var exact in new[] { true, false })
 			{
-				isPm = false;
-				return true;
-			}
-			if (IsDesignatorMatch(designator, culture.DateTimeFormat.PMDesignator))
-			{
-				isPm = true;
-				return true;
+				if (IsDesignatorMatch(designator, culture.DateTimeFormat.AMDesignator, exact))
+				{
+					isPm = false;
+					return true;
+				}
+				if (IsDesignatorMatch(designator, culture.DateTimeFormat.PMDesignator, exact))
+				{
+					isPm = true;
+					return true;
+				}
 			}
 		}
 		isPm = false;
 		return false;
 	}
 
-	static bool IsDesignatorMatch(string text, string designator)
+	static bool IsDesignatorMatch(string text, string designator, bool exact)
 	{
 		if (string.IsNullOrEmpty(designator))
 			return false;
-		return designator.Equals(text, StringComparison.CurrentCultureIgnoreCase)
-			|| designator.StartsWith(text, StringComparison.CurrentCultureIgnoreCase)
+		if (exact)
+			return designator.Equals(text, StringComparison.CurrentCultureIgnoreCase);
+		return designator.StartsWith(text, StringComparison.CurrentCultureIgnoreCase)
 			|| text.StartsWith(designator, StringComparison.CurrentCultureIgnoreCase);
 	}
 
 	/// <summary>
-	/// Clamps the specified value to the <see cref="MinDate"/> and <see cref="MaxDate"/> range.
+	/// Clamps the specified value to the <see cref="MinDate"/> and <see cref="MaxDate"/> range, and to the range the
+	/// <see cref="Culture"/>'s calendar can display.
 	/// </summary>
 	/// <param name="value">Value to clamp, or <c>null</c>.</param>
 	/// <returns>The clamped value, or <c>null</c> if <paramref name="value"/> is <c>null</c>.</returns>
@@ -316,11 +463,19 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 	{
 		if (value == null)
 			return null;
-		if (value.Value < minDate)
-			return minDate;
-		if (value.Value > maxDate)
-			return maxDate;
-		return value;
+		var result = value.Value;
+		if (result < minDate)
+			result = minDate;
+		if (result > maxDate)
+			result = maxDate;
+
+		// Formatting a date outside the calendar's range throws (e.g. DateTime.MinValue with the Persian calendar).
+		var calendar = maskCulture.DateTimeFormat.Calendar;
+		if (result < calendar.MinSupportedDateTime)
+			result = calendar.MinSupportedDateTime;
+		if (result > calendar.MaxSupportedDateTime)
+			result = calendar.MaxSupportedDateTime;
+		return result;
 	}
 
 	/// <summary>
@@ -357,9 +512,16 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 
 	DateTimeSegment? GetSegmentForCaret(int caretIndex)
 	{
+		// a segment the caret is in wins over one it's just after, as segments can be adjacent (e.g. "tth:mm")
 		foreach (var segment in patternInfo.Segments)
 		{
-			if (segment.Contains(caretIndex) || caretIndex == segment.Start + segment.Length)
+			if (segment.Contains(caretIndex))
+				return segment;
+		}
+
+		foreach (var segment in patternInfo.Segments)
+		{
+			if (caretIndex == segment.Start + segment.Length)
 				return segment;
 		}
 
@@ -417,13 +579,13 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 				var start = ++i;
 				while (i < format.Length && format[i] != quote)
 					i++;
-				AppendLiteral(formatBuilder, parseBuilder, maskBuilder, format.Substring(start, i - start));
+				AppendLiteral(culture, formatBuilder, parseBuilder, maskBuilder, format.Substring(start, i - start));
 				continue;
 			}
 
 			if (ch == '\\' && i + 1 < format.Length)
 			{
-				AppendLiteral(formatBuilder, parseBuilder, maskBuilder, format[++i].ToString());
+				AppendLiteral(culture, formatBuilder, parseBuilder, maskBuilder, format[++i].ToString());
 				continue;
 			}
 
@@ -436,14 +598,26 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 					i++;
 				}
 
+				if (ch == 'g')
+				{
+					// The era can't be edited, so show it as text when the calendar only has one, otherwise leave it out.
+					var calendar = culture.DateTimeFormat.Calendar;
+					if (calendar.Eras.Length == 1)
+					{
+						var eraName = CleanForMask(culture.DateTimeFormat.GetEraName(calendar.Eras[0]));
+						AppendLiteral(culture, formatBuilder, parseBuilder, maskBuilder, eraName);
+					}
+					continue;
+				}
+
 				if (TryAppendToken(ch, tokenLength, culture, formatBuilder, parseBuilder, maskBuilder, segments))
 					continue;
 
-				AppendLiteral(formatBuilder, parseBuilder, maskBuilder, new string(ch, tokenLength));
+				AppendLiteral(culture, formatBuilder, parseBuilder, maskBuilder, new string(ch, tokenLength));
 				continue;
 			}
 
-			AppendLiteral(formatBuilder, parseBuilder, maskBuilder, ch.ToString());
+			AppendLiteral(culture, formatBuilder, parseBuilder, maskBuilder, ch.ToString());
 		}
 
 		return new DateTimePatternInfo(formatBuilder.ToString(), parseBuilder.ToString(), maskBuilder.ToString(), segments.ToArray());
@@ -502,9 +676,12 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 				break;
 			case 't':
 			{
-				var designatorLength = Math.Max(1, Math.Max(culture.DateTimeFormat.AMDesignator?.Length ?? 0, culture.DateTimeFormat.PMDesignator?.Length ?? 0));
+				// "t" shows only the first character of the designator
+				var designatorLength = tokenLength == 1 ? 1 : Math.Max(1, Math.Max(culture.DateTimeFormat.AMDesignator?.Length ?? 0, culture.DateTimeFormat.PMDesignator?.Length ?? 0));
 				normalizedToken = tokenLength == 1 ? "t" : "tt";
-				maskToken = new string('L', designatorLength);
+				// designators can have punctuation and spaces (e.g. "p.m." or "a. m."), and the shorter of AM and PM
+				// leaves the rest of the slots empty
+				maskToken = new string('C', designatorLength);
 				parseToken = "t";
 				part = DateTimeSegmentPart.Designator;
 				break;
@@ -513,30 +690,37 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 				return false;
 		}
 
-		segments.Add(new DateTimeSegment(maskBuilder.Length, maskToken.Length, part.Value));
+		segments.Add(new DateTimeSegment(GetTextLength(maskBuilder), maskToken.Length, part.Value));
 		formatBuilder.Append(normalizedToken);
 		parseBuilder.Append(parseToken);
 		maskBuilder.Append(maskToken);
 		return true;
 	}
 
-	static void AppendLiteral(StringBuilder formatBuilder, StringBuilder parseBuilder, StringBuilder maskBuilder, string literal)
+	// Segments index into the text, which has no escape characters.
+	static int GetTextLength(StringBuilder mask)
+	{
+		var length = 0;
+		for (var i = 0; i < mask.Length; i++)
+		{
+			if (mask[i] == '\\')
+				i++;
+			length++;
+		}
+		return length;
+	}
+
+	static void AppendLiteral(CultureInfo culture, StringBuilder formatBuilder, StringBuilder parseBuilder, StringBuilder maskBuilder, string literal)
 	{
 		foreach (var ch in literal)
 		{
-			if (ch == '/')
+			if (ch == '/' || ch == ':')
 			{
-				formatBuilder.Append('/');
-				parseBuilder.Append('/');
-				maskBuilder.Append('/');
-				continue;
-			}
-
-			if (ch == ':')
-			{
-				formatBuilder.Append(':');
-				parseBuilder.Append(':');
-				maskBuilder.Append(':');
+				// The mask's own culture can differ from ours (a neutral culture is swapped for a specific one), so
+				// write our separator into the mask instead of letting it expand '/' or ':' itself.
+				formatBuilder.Append(ch);
+				parseBuilder.Append(ch);
+				AppendMaskLiteral(maskBuilder, ch == '/' ? culture.DateTimeFormat.DateSeparator : culture.DateTimeFormat.TimeSeparator);
 				continue;
 			}
 
@@ -547,7 +731,14 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 			}
 			formatBuilder.Append(ch);
 			parseBuilder.Append(ch);
+			AppendMaskLiteral(maskBuilder, ch.ToString());
+		}
+	}
 
+	static void AppendMaskLiteral(StringBuilder maskBuilder, string literal)
+	{
+		foreach (var ch in literal)
+		{
 			if (IsMaskLiteralEscapeRequired(ch))
 				maskBuilder.Append('\\');
 			maskBuilder.Append(ch);
@@ -561,7 +752,7 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 
 	static bool IsMaskLiteralEscapeRequired(char ch)
 	{
-		return ch is '0' or '9' or '#' or 'L' or '?' or '&' or 'C' or 'A' or 'a' or '.' or ',' or '$' or '<' or '>' or '|' or '\\';
+		return ch is '0' or '9' or '#' or 'L' or '?' or '&' or 'C' or 'A' or 'a' or '.' or ',' or ':' or '/' or '$' or '<' or '>' or '|' or '\\';
 	}
 
 	/// <inheritdoc/>
@@ -591,6 +782,10 @@ public class DateTimeMaskedTextProvider : IMaskedTextProvider<DateTime?>
 
 	/// <inheritdoc/>
 	public IEnumerable<int> EditPositions => inner.EditPositions;
+
+	/// <inheritdoc/>
+	/// <since>2.14</since>
+	public IEnumerable<Range<int>> EditableRanges => patternInfo.Segments.Select(r => new Range<int>(r.Start, r.Start + r.Length - 1));
 
 	/// <inheritdoc/>
 	public bool IsEmpty => inner.IsEmpty;

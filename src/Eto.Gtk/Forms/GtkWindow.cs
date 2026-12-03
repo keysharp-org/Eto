@@ -66,6 +66,7 @@ namespace Eto.GtkSharp.Forms
 		internal static readonly object Minimizable_Key = new object();
 		internal static readonly object Maximizable_Key = new object();
 		internal static readonly object AllowFullScreenToggle_Key = new object();
+		internal static readonly object ShowShadow_Key = new object();
 	}
 
 	public abstract class GtkWindow<TControl, TWidget, TCallback> : GtkPanel<TControl, TWidget, TCallback>, Window.IHandler, IGtkWindow
@@ -249,6 +250,13 @@ namespace Eto.GtkSharp.Forms
 		{
 			get { return !Control.SkipTaskbarHint; }
 			set { Control.SkipTaskbarHint = !value; }
+		}
+
+		// the window manager or compositor decides on shadows, so this is only remembered
+		public bool ShowShadow
+		{
+			get => Widget.Properties.Get<bool?>(GtkWindow.ShowShadow_Key) ?? WindowStyle != WindowStyle.None;
+			set => Widget.Properties.Set<bool?>(GtkWindow.ShowShadow_Key, value);
 		}
 
 		public bool Closeable
@@ -493,7 +501,6 @@ namespace Eto.GtkSharp.Forms
 
 			DisableAutoSizeUpdate++;
 			HandleEvent(Window.WindowStateChangedEvent); // to set restore bounds properly
-			HandleEvent(Window.ClosingEvent); // to chain application termination events
 			HandleEvent(Eto.Forms.Control.SizeChangedEvent); // for RestoreBounds
 			HandleEvent(Window.LocationChangedEvent); // for RestoreBounds
 			Control.SetSizeRequest(-1, -1);
@@ -802,40 +809,10 @@ namespace Eto.GtkSharp.Forms
 		{
 			var args = new CancelEventArgs();
 			Callback.OnClosing(Widget, args);
-			var shouldQuit = false;
 			if (!args.Cancel)
-			{
-				if (closing != null)
-					closing(args);
-				else
-				{
-					var windows = Gdk.Screen.Default.ToplevelWindows.Where(r => !r.State.HasFlag(Gdk.WindowState.Withdrawn) && r.WindowType != Gdk.WindowType.Temp).ToList();
-					// only terminate the application when closing the last window if there is a main form set,
-					// otherwise fall through so the Closed event still fires without quitting the run loop
-					if (windows.Count == 1 && ReferenceEquals(windows[0], Control.GetWindow()) && Application.Instance.MainForm is { IsDisposed: false, Loaded: true })
-					{
-						var app = ((ApplicationHandler)Application.Instance.Handler);
-						// Fire Terminating so the app can veto QUITTING. Use a separate CancelEventArgs: a veto
-						// (Cancel = true, i.e. "keep the app running") must not also cancel THIS window's own close.
-						// Letting a Terminating veto keep the window open only makes sense for the MainForm (the
-						// "are you sure you want to quit?" pattern); a transient/dialog window that merely happens to
-						// be the last non-withdrawn top-level must still close even when the app declines to quit --
-						// otherwise a modal dialog gets trapped in its ShowModal loop and its buttons appear dead.
-						var terminatingArgs = new CancelEventArgs();
-						app.Callback.OnTerminating(app.Widget, terminatingArgs);
-						shouldQuit = !terminatingArgs.Cancel;
-						if (terminatingArgs.Cancel && ReferenceEquals(Widget, Application.Instance.MainForm))
-							args.Cancel = true;
-					}
-				}
-			}
+				closing?.Invoke(args);
 			if (!args.Cancel)
-			{
 				Callback.OnClosed(Widget, EventArgs.Empty);
-				if (shouldQuit)
-					ApplicationHandler.Instance.Stop();
-
-			}
 			return !args.Cancel;
 		}
 

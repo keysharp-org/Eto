@@ -175,9 +175,6 @@ namespace Eto.WinForms.Forms
 			Control.Size = sd.Size.Empty;
 
 			base.Initialize();
-
-			// Always handle closing because we want to send Application.Terminating event
-			HandleEvent(Window.ClosingEvent);
 		}
 
 		void Control_Load(object sender, EventArgs e)
@@ -405,9 +402,8 @@ namespace Eto.WinForms.Forms
 			var args = new CancelEventArgs(e.Cancel);
 			Callback.OnClosing(Widget, args);
 
-			if (!e.Cancel && swf.Application.OpenForms.Count <= 1
-				|| e.CloseReason == swf.CloseReason.ApplicationExitCall
-				|| e.CloseReason == swf.CloseReason.WindowsShutDown)
+			// Application.QuitMode handles everything else, but the OS can end the session without asking us
+			if (!args.Cancel && e.CloseReason == swf.CloseReason.WindowsShutDown)
 			{
 				var app = ((ApplicationHandler)Application.Instance.Handler);
 				// Fire Terminating so the app can veto QUITTING, but with a separate CancelEventArgs so a veto
@@ -539,6 +535,20 @@ namespace Eto.WinForms.Forms
 		{
 			get { return Control.ShowInTaskbar; }
 			set { Control.ShowInTaskbar = value; }
+		}
+
+		bool? showShadow;
+
+		// windows can't drop the shadow from a bordered window, only add one to a borderless window
+		public bool ShowShadow
+		{
+			get => showShadow ?? WindowStyle != WindowStyle.None;
+			set
+			{
+				showShadow = value;
+				if (Control is EtoFormBase form)
+					form.DropShadow = value;
+			}
 		}
 
 		public virtual bool Topmost

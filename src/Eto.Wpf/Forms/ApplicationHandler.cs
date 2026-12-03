@@ -198,6 +198,8 @@ public class ApplicationHandler : WidgetHandler<sw.Application, Application, App
 		return ThemeStyle.Light;
 	}
 
+	public Icon Icon => Win32ApplicationIcon.GetIcoData() is byte[] data ? new Icon(new MemoryStream(data)) : null;
+
 	public bool IsActive
 	{
 		get => _isActive ?? Win32.ApplicationIsActivated();
@@ -289,12 +291,16 @@ public class ApplicationHandler : WidgetHandler<sw.Application, Application, App
 
 	public void Quit()
 	{
+		var args = new CancelEventArgs();
+		Callback.OnTerminating(Widget, args);
+		if (args.Cancel)
+			return;
+
 		// Control.Windows also lists windows that were created but never shown, which a later Run can still show.
 		// A window whose show is still delayed isn't visible yet, but is open and can veto.
 		bool IsOpen(sw.Window window) => window.IsVisible || Widget.Windows.Any(w => w.Loaded && ReferenceEquals(w.ControlObject, window));
 
-		// The main form goes last, as closing it ends the Run whatever the other windows decide.
-		foreach (var window in Control.Windows.Cast<sw.Window>().Where(IsOpen).OrderBy(window => window == _trackedMainWindow).ToList())
+		foreach (var window in Control.Windows.Cast<sw.Window>().Where(IsOpen).ToList())
 		{
 			window.Close();
 			if (IsOpen(window))
@@ -451,6 +457,8 @@ public class ApplicationHandler : WidgetHandler<sw.Application, Application, App
 		// Stop has no frame to exit during Initialized.
 		if (!_attached && !_stopRequested)
 		{
+			// Eto decides when to quit, see Application.QuitMode.
+			Control.ShutdownMode = sw.ShutdownMode.OnExplicitShutdown;
 			if (!IsStarted)
 				HandleStartup();
 			// Tracked only until it closes, as Widget.MainForm can still hold the closed form of an earlier Run.
@@ -496,7 +504,6 @@ public class ApplicationHandler : WidgetHandler<sw.Application, Application, App
 	void OnMainWindowClosed(object sender, EventArgs e)
 	{
 		_trackedMainWindow = null;
-		Stop();
 	}
 
 	public void Restart()
@@ -510,7 +517,7 @@ public class ApplicationHandler : WidgetHandler<sw.Application, Application, App
 		switch (id)
 		{
 			case Application.TerminatingEvent:
-				// handled by WpfWindow
+				// handled by Quit
 				break;
 			case Application.UnhandledExceptionEvent:
 				AppDomain.CurrentDomain.UnhandledException += OnCurrentDomainUnhandledException;

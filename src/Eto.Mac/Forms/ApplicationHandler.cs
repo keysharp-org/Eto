@@ -114,9 +114,13 @@ namespace Eto.Mac.Forms
 			}
 		}
 
+		// the main form is really closed when quitting, rather than hidden
+		internal bool IsTerminating { get; set; }
+
 		public bool ShouldCloseForm(Window window, bool wasClosed)
 		{
-			if (ReferenceEquals(window, Widget.MainForm))
+			// only the platform default keeps the main form around to show again from the dock
+			if (ReferenceEquals(window, Widget.MainForm) && Widget.QuitMode == QuitMode.Default && !IsTerminating)
 			{
 				if (AllowClosingMainForm && wasClosed)
 					Widget.MainForm = null;
@@ -317,32 +321,27 @@ namespace Eto.Mac.Forms
 				return;
 			}
 
-			// The main form goes last, as closing it raises Terminating and ends the loop whatever the other windows decide.
-			foreach (var window in Widget.Windows.Where(w => !ReferenceEquals(w, Widget.MainForm)).ToList())
+			IsTerminating = true;
+			try
 			{
-				window.Close();
-				if (window.Loaded)
-					return;
-			}
-
-			var args = new CancelEventArgs();
-			// An earlier Run can leave its closed main form assigned, or the form may never have been shown.
-			var mainForm = Widget.MainForm is { IsDisposed: false, Loaded: true } form ? form.Handler as IMacWindow : null;
-			if (mainForm != null)
-				args.Cancel = !mainForm.CloseWindow(ce => Callback.OnTerminating(Widget, ce));
-			else
+				var args = new CancelEventArgs();
 				Callback.OnTerminating(Widget, args);
+				if (args.Cancel)
+					return;
 
-			if (!args.Cancel)
-			{
-				if (mainForm != null)
+				foreach (var window in Widget.Windows.ToList())
 				{
-					// CloseWindow only raises the events, and the window's own close then finds it unloaded.
-					mainForm.Control?.Close();
-					// AppDelegate would show the closed form again when a later Run activates.
-					Widget.MainForm = null;
+					window.Close();
+					if (window.Loaded)
+						return;
 				}
+
+				Widget.MainForm = null;
 				Stop();
+			}
+			finally
+			{
+				IsTerminating = false;
 			}
 		}
 
@@ -517,6 +516,8 @@ namespace Eto.Mac.Forms
 		public Keys AlternateModifier => Keys.Alt;
 
 		public bool IsActive => Control.Active;
+
+		public Icon Icon => Control.ApplicationIconImage is NSImage image ? new Icon(new Eto.Mac.Drawing.IconHandler(image)) : null;
 
 		Theme _currentTheme = Themes.System;
 		public Theme Theme

@@ -35,6 +35,27 @@ namespace Eto.Wpf.Forms
 		internal static readonly object MonitorKeys_Key = new object();
 		internal static readonly object KeyMonitor_Key = new object();
 		internal static readonly object AllowFullScreenToggle_Key = new object();
+		internal static readonly object ShowShadow_Key = new object();
+
+		const int WM_DWMCOMPOSITIONCHANGED = 0x031E;
+
+		[DllImport("dwmapi.dll")]
+		static extern int DwmIsCompositionEnabled(out bool enabled);
+
+		/// <summary>
+		/// Add after setting a WindowChrome, as hooks added later run first.
+		/// </summary>
+		internal static readonly swin.HwndSourceHook CompositionChangedHook = CompositionChangedHookProc;
+
+		static IntPtr CompositionChangedHookProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+		{
+			// WindowChrome drops its glass frame when told composition is off, then extends it again on the next
+			// change, which throws if DWM isn't ready yet (e.g. while it restarts after a display driver reset).
+			// Hiding the "off" notification means it never has to re-extend.
+			if (msg == WM_DWMCOMPOSITIONCHANGED && (DwmIsCompositionEnabled(out var enabled) != 0 || !enabled))
+				handled = true;
+			return IntPtr.Zero;
+		}
 	}
 	
 	public class EtoWindowContent : swc.DockPanel
@@ -149,8 +170,6 @@ namespace Eto.Wpf.Forms
 			Control.SizeChanged += Control_SizeChanged;
 			// must be before any WindowStateChanged handler so the state is correct when it is raised
 			Control.StateChanged += Control_StateChanged;
-			// needed to handle Application.Terminating event
-			HandleEvent(Window.ClosingEvent);
 		}
 
 		protected virtual void OnSourceInitialized()
@@ -430,38 +449,7 @@ namespace Eto.Wpf.Forms
 			IsClosing = true;
 			var args = new CancelEventArgs { Cancel = e.Cancel };
 			Callback.OnClosing(Widget, args);
-			bool willShutDown = false;
-			bool endsRun = false;
-			if (sw.Application.Current.Dispatcher == Dispatcher.CurrentDispatcher)
-			{
-				// Run keeps an explicit ShutdownMode so it can run again, and ends with the main form instead.
-				endsRun = ApplicationHandler.Instance is { IsAttached: false } && ReferenceEquals(Widget, Application.Instance.MainForm);
-				willShutDown =
-					(
-						sw.Application.Current.ShutdownMode == sw.ShutdownMode.OnLastWindowClose
-						&& sw.Application.Current.Windows.Count == 1
-					)
-					|| (
-						sw.Application.Current.ShutdownMode == sw.ShutdownMode.OnMainWindowClose
-						&& sw.Application.Current.MainWindow == Control
-					);
-			}
-
-			if (!args.Cancel && (willShutDown || endsRun))
-			{
-				// last window closing, so call OnTerminating to let the app abort terminating.
-				// Use a separate CancelEventArgs so a veto (Cancel = true, "keep the app running") doesn't also
-				// cancel THIS window's own close. Letting a Terminating veto keep the window open only makes sense
-				// for the MainForm; a transient/dialog window must still close even when the app declines to quit
-				// -- otherwise a modal dialog gets trapped in its ShowModal loop and its buttons appear dead.
-				var app = ((ApplicationHandler)Application.Instance.Handler);
-				var terminatingArgs = new CancelEventArgs(args.Cancel);
-				app.Callback.OnTerminating(app.Widget, terminatingArgs);
-				if (terminatingArgs.Cancel && ReferenceEquals(Widget, Application.Instance.MainForm))
-					args.Cancel = true;
-			}
 			e.Cancel = args.Cancel;
-			IsApplicationClosing = !e.Cancel && willShutDown;
 			IsClosing = !e.Cancel;
 			if (!e.Cancel)
 			{
@@ -483,8 +471,6 @@ namespace Eto.Wpf.Forms
 				LastPixelSize = LogicalPixelSize;
 			}
 		}
-
-		static bool IsApplicationClosing { get; set; }
 
 		public override void OnLoad(EventArgs e)
 		{
@@ -604,17 +590,9 @@ namespace Eto.Wpf.Forms
 
 		public void Close()
 		{
-			if (!IsApplicationClosing)
-			{
-				// prevent crash if we call this more than once..
-				if (!IsClosing)
-				{
-					Control.Close();
-				}
-			}
-			else
-				Visible = false;
-
+			// prevent crash if we call this more than once..
+			if (!IsClosing)
+				Control.Close();
 		}
 
 		public MenuBar Menu
@@ -815,6 +793,17 @@ namespace Eto.Wpf.Forms
 		{
 			get { return Control.ShowInTaskbar; }
 			set { Control.ShowInTaskbar = value; }
+		}
+
+		// windows can't drop the shadow from a bordered window, only add one to a borderless opaque window
+		public bool ShowShadow
+		{
+			get => Widget.Properties.Get<bool?>(WpfWindow.ShowShadow_Key) ?? WindowStyle != WindowStyle.None;
+			set
+			{
+				if (Widget.Properties.TrySet<bool?>(WpfWindow.ShowShadow_Key, value))
+					SetWindowChrome();
+			}
 		}
 		
 		public virtual bool Topmost
@@ -1262,12 +1251,15 @@ namespace Eto.Wpf.Forms
 			if (!isSourceInitialized || fullScreenWindowStyle != null)
 				return;
 			
-			var needsCustomWindowChrome = (Resizable || HasTransparency) && WindowStyle == WindowStyle.None;
+			// non-zero enables DWM NC rendering/shadow for borderless opaque windows
+			var wantsShadow = ShowShadow && !Control.AllowsTransparency;
+			var glassFrameThickness = Control.AllowsTransparency ? sw.Shell.WindowChrome.GlassFrameCompleteThickness : wantsShadow ? new sw.Thickness(1) : default;
+			var needsCustomWindowChrome = (Resizable || HasTransparency || wantsShadow) && WindowStyle == WindowStyle.None;
 
 			var currentWindowChrome = sw.Shell.WindowChrome.GetWindowChrome(Control);
-			if (currentWindowChrome != null && WindowStyle == WindowStyle.None)
+			if (currentWindowChrome != null && WindowStyle == WindowStyle.None && currentWindowChrome.GlassFrameThickness == glassFrameThickness)
 			{
-				// keep window chrome if it is already set, unless WindowStyle is different
+				// keep window chrome if it is already set, unless WindowStyle or the shadow is different
 				// E.g. turning off Resizable makes the background opaque if we remove the WindowChrome
 				return;
 			}
@@ -1283,16 +1275,18 @@ namespace Eto.Wpf.Forms
 					CaptionHeight = 0,
 					// CornerRadius = new sw.CornerRadius(0),
 					// ResizeBorderThickness = Resizable ? new sw.Thickness(4) : new sw.Thickness(0),
-					// non-zero enables DWM NC rendering/shadow for borderless opaque windows
-					// GlassFrameThickness = wantsShadow ? new sw.Thickness(1) : default
-					GlassFrameThickness = Control.AllowsTransparency ? sw.Shell.WindowChrome.GlassFrameCompleteThickness : default,
+					GlassFrameThickness = glassFrameThickness,
 					ResizeBorderThickness = Resizable ? new sw.Thickness(4) : new sw.Thickness(0)
 				};
 				sw.Shell.WindowChrome.SetWindowChrome(Control, windowChrome);
+				var source = HwndSource;
+				source?.RemoveHook(WpfWindow.CompositionChangedHook);
+				source?.AddHook(WpfWindow.CompositionChangedHook);
 			}
 			else
 			{
 				Control.ClearValue(sw.Shell.WindowChrome.WindowChromeProperty);
+				HwndSource?.RemoveHook(WpfWindow.CompositionChangedHook);
 			}
 			RestoreWindowStyle(oldStyle);
 		}

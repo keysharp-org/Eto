@@ -33,17 +33,17 @@ namespace Eto.GtkSharp.Forms.Controls
 
 		public override Gtk.Widget ContainerControl => ScrolledWindow;
 
-		// The tree covers the scrolled window, and a colored scrolled window paints its undershoot over the rows.
-		public override Gtk.Widget BackgroundControl => Control;
-
 		protected override void SetBackgroundColor(Color? color)
 		{
+#if GTK3
+			if (GtkVersion.IsAtLeast(3, 16))
+			{
+				// Keep selected-row theme styles; :not() is available starting with GTK 3.16.
+				Control.SetBackground(color, "*:not(:selected)");
+				return;
+			}
+#endif
 			base.SetBackgroundColor(color);
-			// The color applies in every state, which would leave selected rows looking unselected.
-			if (color != null)
-				Control.SetBackground(SystemColors.Highlight, GtkStateFlags.Selected);
-			else
-				Control.ClearBackground(GtkStateFlags.Selected);
 		}
 
 		public override bool ShouldTranslatePoints => true;

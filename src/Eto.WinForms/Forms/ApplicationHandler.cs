@@ -16,6 +16,8 @@ namespace Eto.WinForms.Forms
 
 		public static ApplicationHandler Instance => Eto.Forms.Application.Instance?.Handler as ApplicationHandler;
 
+		public Icon Icon => Win32ApplicationIcon.GetIcoData() is byte[] data ? new Icon(new MemoryStream(data)) : null;
+
 		bool _isActive;
 		public bool IsActive
 		{
@@ -126,8 +128,8 @@ namespace Eto.WinForms.Forms
 
 				_stopRequested = false;
 				Callback.OnInitialized(Widget, EventArgs.Empty);
-				// ExitThread only reaches a loop that is already running, and a closed main form can't start one.
-				if (!_stopRequested && applicationContext.MainForm?.IsDisposed != true)
+				// ExitThread only reaches a loop that is already running.
+				if (!_stopRequested)
 				{
 					swf.Application.Run(applicationContext);
 					// The message filters belong to the thread context that ended with the loop.
@@ -137,7 +139,7 @@ namespace Eto.WinForms.Forms
 					{
 					}
 				}
-				// A finished loop leaves its ThreadExit handler on this one, and a skipped loop its closed main form.
+				// A finished loop leaves its ThreadExit handler on this context.
 				applicationContext = new swf.ApplicationContext();
 			}
 			else
@@ -253,9 +255,9 @@ namespace Eto.WinForms.Forms
 			SetOptions();
 		}
 
+		// Eto decides when to quit (see Application.QuitMode), so the context never gets a MainForm to exit with
 		public void OnMainFormChanged()
 		{
-			applicationContext.MainForm = (swf.Form)Widget.MainForm.ControlObject;
 		}
 
 		public void Quit()
@@ -265,8 +267,12 @@ namespace Eto.WinForms.Forms
 				Invoke(Quit);
 				return;
 			}
-			// The main form goes last, as closing it ends the loop whatever the other forms decide.
-			foreach (var form in swf.Application.OpenForms.Cast<swf.Form>().OrderBy(form => form == applicationContext.MainForm).ToList())
+			var args = new CancelEventArgs();
+			Callback.OnTerminating(Widget, args);
+			if (args.Cancel)
+				return;
+
+			foreach (var form in swf.Application.OpenForms.Cast<swf.Form>().ToList())
 			{
 				form.Close();
 				// A modal form that accepted the close stays open until its own loop ends.
@@ -289,7 +295,7 @@ namespace Eto.WinForms.Forms
 			switch (id)
 			{
 				case Application.TerminatingEvent:
-					// handled by WindowHandler
+					// handled by Quit and WindowHandler
 					break;
 				case Application.UnhandledExceptionEvent:
 					swf.Application.ThreadException += OnUnhandledThreadException;
