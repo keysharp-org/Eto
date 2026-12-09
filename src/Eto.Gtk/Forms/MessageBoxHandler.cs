@@ -97,12 +97,9 @@ namespace Eto.GtkSharp.Forms
 			// must add buttons manually for this case
 			if (Buttons == MessageBoxButtons.YesNoCancel)
 			{
-				var bn = (Gtk.Button)dialog.AddButton(Gtk.Stock.No, (int)Gtk.ResponseType.No);
-				bn.UseStock = true;
-				var bc = (Gtk.Button)dialog.AddButton(Gtk.Stock.Cancel, (int)Gtk.ResponseType.Cancel);
-				bc.UseStock = true;
-				var by = (Gtk.Button)dialog.AddButton(Gtk.Stock.Yes, (int)Gtk.ResponseType.Yes);
-				by.UseStock = true;
+				dialog.AddButton(Helper.GetGtkLabel("_No"), Gtk.ResponseType.No);
+				dialog.AddButton(Helper.GetGtkLabel("_Cancel"), Gtk.ResponseType.Cancel);
+				dialog.AddButton(Helper.GetGtkLabel("_Yes"), Gtk.ResponseType.Yes);
 			}
 			dialog.DefaultResponse = DefaultButton.ToGtk(Buttons);
 			return dialog;

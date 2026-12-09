@@ -139,16 +139,12 @@ namespace Eto.GtkSharp.Forms.Menu
 			Control.ShowAll();
 		}
 
-		PointF? showLocation;
-
 		public void Show(Control relativeTo, PointF? location)
 		{
 			Prepare();
 
 			if (location == null)
 			{
-				showLocation = null;
-
 				var trigger = Gtk.Global.CurrentEvent;
 				try
 				{
@@ -156,11 +152,11 @@ namespace Eto.GtkSharp.Forms.Menu
 						Control.PopupAtPointer(trigger);
 					// Deferred callbacks have no event; GDK still knows which local surface holds the pointer.
 					else if (Gdk.Display.Default?.DefaultSeat?.Pointer is Gdk.Device pointer
-						&& pointer.GetWindowAtPosition(out var x, out var y) is Gdk.Window window)
-						Control.PopupAtRect(window, new Gdk.Rectangle(x, y, 1, 1),
+						&& pointer.GetWindowAtPosition(out var x, out var y) is Gdk.Window pointerWindow)
+						Control.PopupAtRect(pointerWindow, new Gdk.Rectangle(x, y, 1, 1),
 							Gdk.Gravity.SouthEast, Gdk.Gravity.NorthWest, trigger);
 					else
-						Control.Popup();
+						Control.PopupAtPointer(null);
 				}
 				finally
 				{
@@ -171,27 +167,32 @@ namespace Eto.GtkSharp.Forms.Menu
 				return;
 			}
 
-			// Subtracting the same GDK origin leaves a surface-relative point, including on Wayland.
-			var widget = relativeTo?.GetContainerWidget();
-			if (widget?.Toplevel?.GetWindow() is Gdk.Window toplevelWindow)
-			{
-				var point = relativeTo.PointToScreen(location.Value);
-				toplevelWindow.GetOrigin(out var originX, out var originY);
-				Control.PopupAtRect(toplevelWindow, new Gdk.Rectangle((int)(point.X - originX), (int)(point.Y - originY), 1, 1),
-					Gdk.Gravity.NorthWest, Gdk.Gravity.NorthWest, null);
-				return;
-			}
-
-			showLocation = relativeTo?.PointToScreen(location.Value) ?? location;
-			Control.Popup(null, null, PopupMenuPosition, 3u, Gtk.Global.CurrentEventTime);
+			var rect = GetPopupRect(relativeTo, location.Value, out var window);
+			if (window != null)
+				Control.PopupAtRect(window, rect, Gdk.Gravity.NorthWest, Gdk.Gravity.NorthWest, null);
+			else
+				Control.PopupAtPointer(null);
 		}
 
-		void PopupMenuPosition(Gtk.Menu menu, out int x, out int y, out bool push_in)
+		static Gdk.Rectangle GetPopupRect(Control relativeTo, PointF location, out Gdk.Window window)
 		{
-			var location = showLocation ?? Mouse.Position;
-			x = (int)location.X;
-			y = (int)location.Y;
-			push_in = false;
+			var widget = relativeTo?.GetContainerWidget();
+			// location is relative to the control, the rect must be relative to a gdk window
+			if (widget?.Toplevel is Gtk.Window toplevel && toplevel.Window != null
+				&& widget.TranslateCoordinates(toplevel, (int)location.X, (int)location.Y, out var x, out var y))
+			{
+				window = toplevel.Window;
+				return new Gdk.Rectangle(x, y, 1, 1);
+			}
+
+			// location is in screen coordinates, so position relative to the active window
+			var screenLocation = relativeTo?.PointToScreen(location) ?? location;
+			var parent = Gtk.Window.ListToplevels().FirstOrDefault(r => r.IsActive && r.Window != null);
+			window = parent?.Window;
+			if (window == null)
+				return new Gdk.Rectangle();
+			window.GetOrigin(out var originX, out var originY);
+			return new Gdk.Rectangle((int)screenLocation.X - originX, (int)screenLocation.Y - originY, 1, 1);
 		}
 
 		void HandleMenuClosed (object sender, EventArgs e)

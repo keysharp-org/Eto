@@ -138,6 +138,9 @@ namespace Eto.GtkSharp
 			[DllImport(libglib, CallingConvention = CallingConvention.Cdecl)]
 			public extern static void g_error_free(IntPtr error);
 
+			[DllImport(libglib, CallingConvention = CallingConvention.Cdecl)]
+			public extern static IntPtr g_dgettext(string domain, string msgid);
+
 			[DllImport(libgio, CallingConvention = CallingConvention.Cdecl)]
 			public extern static IntPtr g_memory_input_stream_new_from_bytes(IntPtr bytes);
 
@@ -473,6 +476,9 @@ namespace Eto.GtkSharp
 			[DllImport(libglib, CallingConvention = CallingConvention.Cdecl)]
 			public extern static void g_error_free(IntPtr error);
 
+			[DllImport(libglib, CallingConvention = CallingConvention.Cdecl)]
+			public extern static IntPtr g_dgettext(string domain, string msgid);
+
 			[DllImport(libgio, CallingConvention = CallingConvention.Cdecl)]
 			public extern static IntPtr g_memory_input_stream_new_from_bytes(IntPtr bytes);
 
@@ -807,6 +813,9 @@ namespace Eto.GtkSharp
 
 			[DllImport(libglib, CallingConvention = CallingConvention.Cdecl)]
 			public extern static void g_error_free(IntPtr error);
+
+			[DllImport(libglib, CallingConvention = CallingConvention.Cdecl)]
+			public extern static IntPtr g_dgettext(string domain, string msgid);
 
 			[DllImport(libgio, CallingConvention = CallingConvention.Cdecl)]
 			public extern static IntPtr g_memory_input_stream_new_from_bytes(IntPtr bytes);
@@ -1165,6 +1174,16 @@ namespace Eto.GtkSharp
 				NMMac.g_error_free(error);
 			else
 				NMWindows.g_error_free(error);
+		}
+
+		public static IntPtr g_dgettext(string domain, string msgid)
+		{
+			if (EtoEnvironment.Platform.IsLinux)
+				return NMLinux.g_dgettext(domain, msgid);
+			else if (EtoEnvironment.Platform.IsMac)
+				return NMMac.g_dgettext(domain, msgid);
+			else
+				return NMWindows.g_dgettext(domain, msgid);
 		}
 
 		public static IntPtr g_memory_input_stream_new_from_bytes(IntPtr bytes)
