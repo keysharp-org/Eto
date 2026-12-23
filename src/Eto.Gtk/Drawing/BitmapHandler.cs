@@ -421,12 +421,13 @@ namespace Eto.GtkSharp.Drawing
 			var b = (uint)(byte)(argb >> 16);
 			var g = (uint)(byte)(argb >> 8);
 			var r = (uint)(byte)(argb);
-			if (a > 0)
+			if (a > 0 && a < 255)
 			{
-				// Round to preserve Cairo's premultiplied channels across conversions.
-				b = (b * 255 + a / 2) / a;
-				g = (g * 255 + a / 2) / a;
-				r = (r * 255 + a / 2) / a;
+				// Round to preserve Cairo's premultiplied channels across conversions. Scaling an image can leave a
+				// channel above its alpha, and what exceeds 255 would run over into the next channel.
+				b = Math.Min(255, (b * 255 + a / 2) / a);
+				g = Math.Min(255, (g * 255 + a / 2) / a);
+				r = Math.Min(255, (r * 255 + a / 2) / a);
 			}
 			return unchecked((int)((a << 24) | (b << 16) | (g << 8) | (r)));
 		}
